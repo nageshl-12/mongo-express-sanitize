@@ -54,5 +54,9 @@
     "express": "^5.3.0",
     "express4": "npm:express@^4.22.3",
     "typescript": "^7.1.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nageshl-12/mongo-express-sanitize.git"
   }
 }
