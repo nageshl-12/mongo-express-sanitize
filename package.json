@@ -12,6 +12,10 @@
     "middleware"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nageshl-12/mongo-express-sanitize.git"
+  },
   "type": "commonjs",
   "main": "index.js",
   "types": "index.d.ts",
