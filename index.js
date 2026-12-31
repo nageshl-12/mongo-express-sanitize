@@ -1,6 +1,13 @@
 'use strict';
 
+const { inspect } = require('node:util');
+
 const DEFAULT_TARGETS = ['body', 'params', 'headers', 'query'];
+const KNOWN_TARGETS = new Set([...DEFAULT_TARGETS, 'cookies', 'signedCookies']);
+// Renaming a prohibited key must never produce one of these.
+const UNSAFE_RENAMES = new Set(['__proto__', 'constructor', 'prototype']);
+const hasOwn = Object.prototype.hasOwnProperty;
+const WARNING = 'MongoSanitizeWarning';
 
 function isTraversable(value) {
   // Binary data (e.g. express.raw()) is skipped: it has no operator keys
@@ -23,7 +30,8 @@ function isProhibited(key, allowDots) {
 
 function checkOptions(options) {
   const { replaceWith, allowDots } = options;
-  if (replaceWith === undefined) return;
+  // null and false mean "remove", as they do in express-mongo-sanitize.
+  if (replaceWith === undefined || replaceWith === null || replaceWith === false) return;
   if (
     typeof replaceWith !== 'string' ||
     replaceWith.includes('$') ||
@@ -53,22 +61,23 @@ function walk(root, { replaceWith, allowDots, dryRun }) {
     for (const key of Object.keys(node)) {
       const value = node[key];
 
+      if (isProhibited(key, allowDots)) {
+        found = true;
+        if (!dryRun) {
+          delete node[key];
+          // A dropped value is left untouched: skip the traversal below.
+          if (!replaceWith || key === '__proto__') continue;
+
+          const next = rename(key, replaceWith, allowDots);
+          // Never overwrite a legitimate field with a renamed malicious one.
+          if (UNSAFE_RENAMES.has(next) || hasOwn.call(node, next)) continue;
+          node[next] = value;
+        }
+      }
+
       if (isTraversable(value) && !seen.has(value)) {
         seen.add(value);
         stack.push(value);
-      }
-
-      if (!isProhibited(key, allowDots)) continue;
-      found = true;
-      if (dryRun) continue;
-
-      delete node[key];
-      if (!replaceWith || key === '__proto__') continue;
-
-      const next = rename(key, replaceWith, allowDots);
-      // Never overwrite a legitimate field with a renamed malicious one.
-      if (next !== '__proto__' && !Object.prototype.hasOwnProperty.call(node, next)) {
-        node[next] = value;
       }
     }
   }
@@ -83,9 +92,105 @@ function sanitize(target, options = {}) {
   return target;
 }
 
-/** True if `target` contains a prohibited key at any depth. */
-function has(target, options = {}) {
-  return walk(target, { allowDots: options.allowDots, dryRun: true });
+/**
+ * True if `target` contains a prohibited key at any depth. The second argument
+ * is an options object, or `allowDots` itself as in express-mongo-sanitize.
+ */
+function has(target, options) {
+  const allowDots = typeof options === 'object' && options !== null ? options.allowDots : options;
+  return walk(target, { allowDots: Boolean(allowDots), dryRun: true });
+}
+
+function pin(req, key, value) {
+  Object.defineProperty(req, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+// Returns the getter behind obj[key], or undefined for a plain property.
+function findGetter(obj, key) {
+  for (let o = obj; o !== null; o = Object.getPrototypeOf(o)) {
+    const descriptor = Object.getOwnPropertyDescriptor(o, key);
+    if (descriptor) return descriptor.get;
+  }
+  return undefined;
+}
+
+// What decides the result of parsing req.query: the parser and the query string.
+function queryContext(req) {
+  const app = req.app;
+  const parser = app && typeof app.get === 'function' ? app.get('query parser fn') : undefined;
+  const url = req.url || '';
+  const mark = url.indexOf('?');
+  return { parser, search: mark === -1 ? '' : url.slice(mark + 1) };
+}
+
+/*
+ * Express 5 parses req.query again on every read, using the query parser of
+ * whichever app is handling the request. A mounted sub-app or a rewritten URL
+ * can therefore produce operators that the first parse never contained, so
+ * every parse is sanitized, not just the first.
+ */
+function guardQuery(req, parse, settings, report) {
+  const cleaned = new Map(); // query parser -> { search, value }
+  let reported = false;
+
+  Object.defineProperty(req, 'query', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      const { parser, search } = queryContext(this);
+      const hit = cleaned.get(parser);
+      if (hit && hit.search === search) return hit.value;
+
+      const value = parse.call(this);
+      if (settings.dryRun && reported) return value;
+      if (!walk(value, settings)) return value;
+
+      // A query that had to be cleaned stays the same object, so changes made
+      // to it by later code are kept.
+      if (!settings.dryRun) cleaned.set(parser, { search, value });
+      if (!reported) {
+        reported = true;
+        report();
+      }
+      return value;
+    },
+    set(value) {
+      pin(this, 'query', value);
+    },
+  });
+}
+
+function cleanTarget(req, key, settings, report) {
+  if (key === 'query') {
+    const parse = findGetter(req, key);
+    if (parse) {
+      guardQuery(req, parse, settings, report);
+      void req.query; // sanitize and report now, not on first use
+      return;
+    }
+  }
+
+  const value = req[key];
+  if (!walk(value, settings)) return;
+  // A custom target may be a getter that builds a new object on each read.
+  if (!settings.dryRun && req[key] !== value) pin(req, key, value);
+  report();
+}
+
+function notify(onSanitize, req, key) {
+  const result = onSanitize({ req, key });
+  // An async callback is not awaited (requests should not wait on a logger),
+  // but its rejection must not take the process down.
+  if (result && typeof result.then === 'function') {
+    result.then(undefined, (error) => {
+      process.emitWarning(`onSanitize rejected: ${inspect(error)}`, WARNING);
+    });
+  }
 }
 
 function mongoSanitize(options = {}) {
@@ -104,26 +209,29 @@ function mongoSanitize(options = {}) {
     dryRun: Boolean(options.dryRun),
   };
   const keys = [...targets];
+  for (const key of keys) {
+    if (!KNOWN_TARGETS.has(key)) {
+      process.emitWarning(
+        `unknown target ${inspect(key)}: it is still sanitized, but check for a typo`,
+        WARNING,
+      );
+    }
+  }
 
   return function mongoSanitizeMiddleware(req, res, next) {
+    let failure;
     for (const key of keys) {
-      const value = req[key];
-      if (!isTraversable(value) || !walk(value, settings)) continue;
-
-      // Express 5 exposes req.query as a getter that re-parses the URL on
-      // every read, which would bring the removed keys back. Pin the clean
-      // object on the request instead.
-      if (!settings.dryRun && req[key] !== value) {
-        Object.defineProperty(req, key, {
-          value,
-          writable: true,
-          enumerable: true,
-          configurable: true,
+      try {
+        cleanTarget(req, key, settings, () => {
+          if (onSanitize && !failure) notify(onSanitize, req, key);
         });
+      } catch (error) {
+        // Keep cleaning the other targets (without further callbacks), so
+        // error handlers never receive unsanitized input.
+        failure = failure || { error };
       }
-
-      if (onSanitize) onSanitize({ req, key });
     }
+    if (failure) throw failure.error;
     next();
   };
 }

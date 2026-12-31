@@ -21,8 +21,10 @@ declare namespace mongoSanitize {
     onSanitize?: (info: { req: Request; key: Target }) => void;
   }
 
-  function sanitize<T>(target: T, options?: SanitizeOptions): T;
-  function has(target: unknown, options?: { allowDots?: boolean }): boolean;
+  /** Cleans `target` in place. `onSanitize` is accepted but not called. */
+  function sanitize<T>(target: T, options?: SanitizeOptions & Pick<Options, 'onSanitize'>): T;
+  /** The second argument is an options object, or `allowDots` itself. */
+  function has(target: unknown, options?: boolean | { allowDots?: boolean }): boolean;
 }
 
 export = mongoSanitize;
