@@ -1,0 +1,58 @@
+{
+  "name": "mongo-express-sanitize",
+  "version": "2.0.0",
+  "description": "Express 4 and 5 middleware that blocks MongoDB operator injection",
+  "keywords": [
+    "express",
+    "mongodb",
+    "mongoose",
+    "sanitize",
+    "nosql-injection",
+    "security",
+    "middleware"
+  ],
+  "license": "MIT",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.mts",
+        "default": "./index.mjs"
+      },
+      "require": {
+        "types": "./index.d.ts",
+        "default": "./index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "index.mjs",
+    "index.d.ts",
+    "index.d.mts"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "peerDependencies": {
+    "@types/express": ">=4"
+  },
+  "peerDependenciesMeta": {
+    "@types/express": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "express": "^5.3.0",
+    "express4": "npm:express@^4.22.3",
+    "typescript": "^7.1.2"
+  }
+}
